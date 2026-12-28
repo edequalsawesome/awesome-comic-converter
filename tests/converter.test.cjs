@@ -338,3 +338,75 @@ test('cap remainder names persist through save and clear status, then reset for 
   assert.equal(converter.pendingFileNames.length, 0);
   assert.doesNotMatch(status.textContent, /resume\.azw3/);
 });
+
+test('ships one copy of a cover that a book stores twice, and keeps every doubtful page', async () => {
+  const proto = loadApp().prototype;
+  const picture = (shift = 0, spot = 0) => Uint8ClampedArray.from({ length: 128 * 192 * 4 }, (_, index) => 40 + (index >> 2) % 150 + shift + (index >> 2 === 100 ? spot : 0));
+  const flat = value => new Uint8ClampedArray(128 * 192 * 4).fill(value);
+  const red = value => flat(0).map((_, index) => index % 4 ? 0 : value);
+  const striped = flat(0).map((_, index) => (index >> 2) % 2 ? 50 : 204);
+  const page = (recordIndex, sample, extra = {}) => ({ recordIndex, sample, width: 1249, height: 1920, format: 'JPEG', extension: 'jpg', ...extra });
+  const run = async (images, settings = {}, metadata = { coverRecordIndex: 3, thumbnailRecordIndex: 4 }, warnings = []) => {
+    const parser = loadParser(); parser.parseFile = async () => ({ images, metadata, imageWarnings: [] });
+    const controller = {
+      parser, readFileAsArrayBuffer: async () => null, optionalSidecarInfo: async () => null, createArchivePayload: () => ({ estimate: 0 }), fileTitle: name => name,
+      duplicateCoverRecord: proto.duplicateCoverRecord, isSamePicture: proto.isSamePicture,
+      sampleImage: async image => { if (!image.sample) throw new Error('undecodable'); return image.sample; },
+    };
+    const result = await proto.prepareResult.call(controller, { file: { name: 'Issue.azw3' }, warnings }, settings, metadata);
+    return { pages: Array.from(result.selected, image => image.recordIndex).join(), noted: result.job.warnings.length > 0, warnings: result.job.warnings };
+  };
+  const thumbnail = page(4, picture(), { width: 156, height: 240 });
+  const book = (cover, first = page(1, picture())) => [first, page(2, picture(65)), cover, thumbnail];
+  const small = { width: 640, height: 983 };
+  const doubled = book(page(3, picture(10), small));
+
+  const converted = await run(doubled);
+  assert.deepEqual([converted.pages, converted.noted], ['1,2', true]);
+  assert.equal((await run(doubled, { coverRecordIndex: 2 })).pages, '2,1');
+  assert.equal((await run(doubled, { coverRecordIndex: 3 })).pages, '3,2', 'picking the other copy swaps it in');
+  assert.equal((await run(doubled, { coverRecordIndex: 1, includeSmall: true })).pages, '1,2,3,4', 'both copies can be brought back');
+
+  for (const [reason, images] of Object.entries({
+    'one changed balloon': book(page(3, picture(0, 60))),
+    'larger cover': book(page(3, picture(), { width: 1500, height: 2306 })),
+    'undecodable': book(page(3, null)),
+    'near-blank': book(page(3, flat(20)), page(1, flat(0))),
+    'flat colour': book(page(3, red(220)), page(1, red(200))),
+    'tinted cover': book(page(3, picture().map((value, index) => value + (index % 4 ? 0 : 45)))),
+    'recoloured region': book(page(3, picture().map((value, index) => value + (index % 4 === 0 && index >> 2 < 6000 ? 45 : 0)))),
+    'striped cover, flat page': book(page(3, striped), page(1, flat(127))),
+    'flat cover, striped page': book(page(3, flat(127)), page(1, striped)),
+    'different shape': book(page(3, picture(), { width: 1200, height: 1200 })),
+    'unknown size': book(page(3, picture(), { width: 0, height: 0 })),
+    'not a JPEG': book(page(3, picture(), { format: 'GIF' })),
+  })) {
+    const kept = await run(images, {}, undefined, [...converted.warnings]);
+    assert.deepEqual([kept.pages, kept.noted], ['3,1,2', false], reason);
+  }
+  const shared = { coverRecordIndex: 3, thumbnailRecordIndex: 3 };
+  assert.equal((await run([page(1, picture()), page(3, picture())], {}, shared)).noted, false, 'the thumbnail filter already handles this');
+  assert.equal((await run([page(1, picture()), page(3, picture())], { coverRecordIndex: 1, includeSmall: true }, shared)).pages, '1,3');
+  const coverFirst = [page(3, picture()), page(5, picture()), page(6, picture(65))];
+  assert.equal((await run(coverFirst)).pages, '3,5,6', 'a cover stored first is page one, so the next page is never compared');
+  assert.equal((await run([page(1, picture(), { width: 156, height: 240 }), ...coverFirst], {}, { coverRecordIndex: 3, thumbnailRecordIndex: 1 })).pages, '3,5,6', 'even after a thumbnail');
+  assert.equal((await run([page(3, picture()), thumbnail])).pages, '3', 'a single-page book keeps its page');
+});
+
+test('cover sampling keeps a thin line visible and releases the bitmap', async () => {
+  const App = loadApp(); const proto = App.prototype;
+  const gradient = Uint8ClampedArray.from({ length: 256 * 384 * 4 }, (_, index) => 240 - (index >> 11));
+  const lined = gradient.slice();
+  for (let x = 40; x < 120; x++) for (const y of [100, 101]) lined.fill(0, (y * 256 + x) * 4, (y * 256 + x) * 4 + 3);
+  let pixels; let open = 0;
+  App._context.createImageBitmap = async (_, { resizeWidth, resizeHeight } = {}) => {
+    assert.deepEqual([resizeWidth, resizeHeight], [256, 384]);
+    open++; return { close: () => { open--; } };
+  };
+  App._context.document.createElement = () => ({ getContext: () => ({ drawImage() {}, getImageData: () => ({ data: pixels }) }) });
+  const sample = async data => { pixels = data; return proto.sampleImage({ data: new Uint8Array(1) }); };
+  const [plain, copy, marked] = [await sample(gradient), await sample(gradient), await sample(lined)];
+  assert.equal(proto.isSamePicture(plain, copy), true);
+  assert.equal(proto.isSamePicture(plain, marked), false);
+  assert.equal(open, 0);
+});
