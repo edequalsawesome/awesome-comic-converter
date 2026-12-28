@@ -399,7 +399,10 @@ test('cover sampling keeps a thin line visible and releases the bitmap', async (
   const lined = gradient.slice();
   for (let x = 40; x < 120; x++) for (const y of [100, 101]) lined.fill(0, (y * 256 + x) * 4, (y * 256 + x) * 4 + 3);
   let pixels; let open = 0;
-  App._context.createImageBitmap = async () => { open++; return { close: () => { open--; } }; };
+  App._context.createImageBitmap = async (_, { resizeWidth, resizeHeight } = {}) => {
+    assert.deepEqual([resizeWidth, resizeHeight], [256, 384]);
+    open++; return { close: () => { open--; } };
+  };
   App._context.document.createElement = () => ({ getContext: () => ({ drawImage() {}, getImageData: () => ({ data: pixels }) }) });
   const sample = async data => { pixels = data; return proto.sampleImage({ data: new Uint8Array(1) }); };
   const [plain, copy, marked] = [await sample(gradient), await sample(gradient), await sample(lined)];
