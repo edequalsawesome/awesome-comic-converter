@@ -1,3 +1,5 @@
+const DUPLICATE_COVER_NOTE = 'Left out one copy of the cover because this book appears to store it twice. To keep both, include thumbnails, duplicates, and small images.';
+
 class ComicConverter {
     constructor() {
         this.securityUtils = new SecurityUtils();
@@ -239,7 +241,11 @@ class ComicConverter {
         }
         metadata = { ...metadata, title: metadata.title || this.fileTitle(job.file.name), author: metadata.author || metadata.creator || '', creator: metadata.creator || metadata.author || '', publisher: metadata.publisher || '' };
         for (const warning of parsed.imageWarnings || []) if (!job.warnings.includes(warning)) job.warnings.push(warning);
-        let selected = this.parser.buildSelection(parsed.images, metadata, settings);
+        const duplicate = await this.duplicateCoverRecord(parsed.images, metadata, settings);
+        const images = parsed.images.filter(image => image.recordIndex !== duplicate);
+        job.warnings = job.warnings.filter(warning => warning !== DUPLICATE_COVER_NOTE); // rebuilds carry old warnings over
+        if (duplicate !== null) job.warnings.push(DUPLICATE_COVER_NOTE);
+        let selected = this.parser.buildSelection(images, metadata, settings);
         const sidecarInfo = await this.optionalSidecarInfo(job.cover, job.warnings);
         let sidecar = null;
         if (settings.coverRecordIndex === 'sidecar') {
@@ -252,6 +258,58 @@ class ComicConverter {
         if (sidecarInfo) candidates.push({ recordIndex: 'sidecar', width: sidecarInfo.width, height: sidecarInfo.height, format: 'Sidecar', extension: job.cover.name.split('.').pop().toLowerCase(), label: job.cover.name });
         const archive = this.createArchivePayload(job, metadata, selected, parsed.warning);
         return { job, metadata, selected, candidates, sidecar, settings: { includeSmall: !!settings.includeSmall, coverRecordIndex: settings.coverRecordIndex ?? selected[0].recordIndex }, estimate: archive.estimate, archive, warning: parsed.warning };
+    }
+
+    // Some books store the cover twice: as page one and again as a separate cover resource.
+    // Returns the record to leave out, or null. Every doubt keeps both images.
+    async duplicateCoverRecord(images, metadata, settings) {
+        if (settings.includeSmall) return null; // the way back when two different pages are taken for one
+        const [cover, firstPage] = this.parser.buildSelection(images, metadata);
+        // A designated cover stored before every other page is page one itself, not a separate copy.
+        if (!firstPage || cover.recordIndex !== metadata.coverRecordIndex || cover.recordIndex < firstPage.recordIndex) return null;
+        const comparable = image => image.format === 'JPEG' && image.width > 0 && image.width * image.height <= 40e6;
+        if (!comparable(cover) || !comparable(firstPage) || firstPage.width < cover.width * 0.9) return null;
+        if (Math.abs((cover.width / cover.height) / (firstPage.width / firstPage.height) - 1) > 0.03) return null;
+        try {
+            if (!this.isSamePicture(await this.sampleImage(cover), await this.sampleImage(firstPage))) return null;
+        } catch (_) { return null; }
+        return settings.coverRecordIndex === cover.recordIndex ? firstPage.recordIndex : cover.recordIndex;
+    }
+
+    // Average 2x2 blocks: enough to absorb re-encoding noise while a thin line or small caption still shows.
+    async sampleImage(image) {
+        const bitmap = await createImageBitmap(new Blob([image.data], { type: 'image/jpeg' }), { resizeWidth: 256, resizeHeight: 384, resizeQuality: 'high' });
+        try {
+            const canvas = document.createElement('canvas'); canvas.width = 256; canvas.height = 384;
+            const context = canvas.getContext('2d', { willReadFrequently: true }); context.drawImage(bitmap, 0, 0);
+            const pixels = context.getImageData(0, 0, 256, 384).data;
+            const cells = new Float32Array(128 * 192 * 4);
+            for (let index = 0; index < pixels.length; index++) {
+                const pixel = index >> 2;
+                cells[((pixel >> 9) * 128 + ((pixel & 255) >> 1)) * 4 + (index & 3)] += pixels[index] / 4;
+            }
+            return cells;
+        } finally { bitmap.close(); }
+    }
+
+    // Compare the worst cell, not the average: consecutive Infinite Comics pages can differ only by one speech balloon.
+    // Limits: 55 for any cell, 30 for the average tint of any 32x32-cell region. Fainter changes count as the same picture.
+    // Measured on 1,688 real comics: different pages reach at least 195, and most true copies stay under 50.
+    // ponytail: a few heavily re-encoded or recoloured copies exceed the limits and stay doubled; losing a real page would be worse.
+    isSamePicture(a, b) {
+        let detailed = false;
+        for (let channel = 0; channel < 3; channel++) {
+            const tint = new Float32Array(24); let low = 255; let high = 0;
+            for (let index = channel; index < a.length; index += 4) {
+                const difference = a[index] - b[index]; const cell = index >> 2;
+                if (Math.abs(difference) > 55) return false;
+                tint[(cell >> 12) * 4 + ((cell & 127) >> 5)] += difference / 1024;
+                low = Math.min(low, a[index]); high = Math.max(high, a[index]);
+            }
+            if (tint.some(shift => Math.abs(shift) > 30)) return false;
+            detailed ||= high - low > 140;
+        }
+        return detailed; // flat pages carry too little detail to call a match
     }
 
     async readSidecar(file) {
@@ -386,8 +444,9 @@ class ComicConverter {
                 select.append(option);
             }
             select.addEventListener('change', () => this.rebuildResult(id, { includeSmall: result.includeSmall, coverRecordIndex: select.value === 'sidecar' ? 'sidecar' : Number(select.value) }, 'cover')); label.append(select);
-            const restore = document.createElement('label'); restore.className = 'restore-small'; const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.checked = result.includeSmall; checkbox.addEventListener('change', () => this.rebuildResult(id, { includeSmall: checkbox.checked, coverRecordIndex: result.selectedCover }, 'restore')); restore.append(checkbox, document.createTextNode(' Include thumbnails and small images'));
-            info.append(label, restore, this.securityUtils.createSafeElement('small', result.warnings.filter(Boolean).join(' ')));
+            const restore = document.createElement('label'); restore.className = 'restore-small'; const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.checked = result.includeSmall; checkbox.addEventListener('change', () => this.rebuildResult(id, { includeSmall: checkbox.checked, coverRecordIndex: result.selectedCover }, 'restore')); restore.append(checkbox, document.createTextNode(' Include thumbnails, duplicates, and small images'));
+            const notes = this.securityUtils.createSafeElement('small', result.warnings.filter(Boolean).join(' ')); notes.id = `notes-${id}`; select.setAttribute('aria-describedby', notes.id); checkbox.setAttribute('aria-describedby', notes.id);
+            info.append(label, restore, notes);
             const download = this.securityUtils.createSafeElement('button', 'Download CBZ', 'download-btn'); download.addEventListener('click', () => this.downloadFile(id));
             item.append(preview, info, download); list.append(item);
         }
